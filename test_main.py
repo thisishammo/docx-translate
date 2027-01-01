@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from deep_translator.exceptions import NotValidLength, RequestError, TooManyRequests
 from deep_translator.validate import is_input_valid
 from docx import Document
 from docx.shared import Pt
@@ -11,6 +12,8 @@ from docx.shared import Pt
 from main import (
     MAX_BYTES,
     MAX_CHARS,
+    MIN_REQUEST_INTERVAL,
+    RateLimitedTranslator,
     get_mymemory_email,
     load_dotenv,
     set_paragraph_text,
@@ -29,6 +32,19 @@ FAILING_PARAGRAPH = (
     "had seen the World. She had passed 2 Years at one of the first "
     "Boarding-schools in London; had spent a fortnight in Southampton."
 )
+
+
+class FakeClock:
+    def __init__(self, start: float = 0.0) -> None:
+        self.now = start
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
 
 
 class ValidatingFakeTranslator:
@@ -136,7 +152,7 @@ class DocxTranslationTests(unittest.TestCase):
             doc.save(str(src))
 
             translator = ValidatingFakeTranslator()
-            count = translate_document(src, dst, translator)
+            count = translate_document(src, dst, translator, min_interval=0)
             self.assertEqual(count, 3)
 
             out = Document(str(dst))
@@ -180,9 +196,17 @@ class DocxTranslationTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             dst = Path(tmpdir) / "translated.docx"
-            translator = ValidatingFakeTranslator()
+            clock = FakeClock()
+            base_translator = ValidatingFakeTranslator()
+            translator = RateLimitedTranslator(
+                base_translator,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+            )
             count = translate_document(project_docx, dst, translator)
             self.assertEqual(count, len(expected_non_empty))
+            self.assertEqual(len(clock.sleeps), len(base_translator.calls) - 1)
+            self.assertTrue(all(delay >= MIN_REQUEST_INTERVAL for delay in clock.sleeps))
 
             out_doc = Document(str(dst))
             self.assertEqual(len(out_doc.paragraphs), len(src_doc.paragraphs))
@@ -237,6 +261,104 @@ class EnvConfigTests(unittest.TestCase):
             parsed = load_dotenv(env_example)
         self.assertIn("MYMEMORY_EMAIL", parsed)
         self.assertTrue(parsed["MYMEMORY_EMAIL"])
+
+
+class RateLimitedTranslatorTests(unittest.TestCase):
+    def test_enforces_min_interval_and_caches_duplicates(self) -> None:
+        clock = FakeClock()
+        calls: list[str] = []
+
+        class StubTranslator:
+            def translate(self, text: str) -> str:
+                calls.append(text)
+                clock.now += 0.05
+                return f"sw:{text}"
+
+        wrapped = RateLimitedTranslator(
+            StubTranslator(),
+            min_interval=0.25,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+        )
+        results = wrapped.translate_batch(["one", "two", "one", "three"])
+        self.assertEqual(results, ["sw:one", "sw:two", "sw:one", "sw:three"])
+        self.assertEqual(calls, ["one", "two", "three"])
+        self.assertEqual(clock.sleeps, [0.25, 0.25])
+
+    def test_retries_too_many_requests_with_exponential_backoff(self) -> None:
+        clock = FakeClock()
+        attempts = 0
+
+        class FlakyTranslator:
+            def translate(self, text: str) -> str:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise TooManyRequests()
+                if attempts == 2:
+                    raise RequestError()
+                return "ok"
+
+        wrapped = RateLimitedTranslator(
+            FlakyTranslator(),
+            min_interval=0.25,
+            max_retries=3,
+            retry_base_delay=2.0,
+            max_retry_delay=5.0,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+        )
+        self.assertEqual(wrapped.translate("hello"), "ok")
+        self.assertEqual(attempts, 3)
+        self.assertEqual(clock.sleeps, [2.0, 4.0])
+
+    def test_raises_after_max_retries_exhausted(self) -> None:
+        clock = FakeClock()
+
+        class AlwaysLimitedTranslator:
+            def translate(self, text: str) -> str:
+                raise TooManyRequests()
+
+        wrapped = RateLimitedTranslator(
+            AlwaysLimitedTranslator(),
+            min_interval=0.25,
+            max_retries=2,
+            retry_base_delay=1.5,
+            max_retry_delay=10.0,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+        )
+        with self.assertRaises(TooManyRequests):
+            wrapped.translate("hello")
+        self.assertEqual(clock.sleeps, [1.5, 3.0])
+
+    def test_does_not_retry_non_transient_errors_or_cache_warnings(self) -> None:
+        clock = FakeClock()
+        calls = 0
+
+        class NonTransientTranslator:
+            def translate(self, text: str) -> str:
+                nonlocal calls
+                calls += 1
+                if text == "bad":
+                    raise NotValidLength(text, 0, 500)
+                return "MYMEMORY WARNING: QUOTA"
+
+        wrapped = RateLimitedTranslator(
+            NonTransientTranslator(),
+            min_interval=0.0,
+            max_retries=3,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+        )
+        with self.assertRaises(NotValidLength):
+            wrapped.translate("bad")
+        self.assertEqual(calls, 1)
+        self.assertEqual(clock.sleeps, [])
+
+        self.assertEqual(wrapped.translate("warn"), "MYMEMORY WARNING: QUOTA")
+        self.assertEqual(wrapped.translate("warn"), "MYMEMORY WARNING: QUOTA")
+        self.assertEqual(calls, 3)
 
 
 if __name__ == "__main__":

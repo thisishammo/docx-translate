@@ -1,14 +1,22 @@
 import os
 import re
+import time
 from pathlib import Path
-from typing import Protocol, Union
+from typing import Callable, Optional, Protocol, Union
 
+import requests
 from deep_translator import MyMemoryTranslator
+from deep_translator.exceptions import RequestError, TooManyRequests
 from docx import Document
 from docx.text.paragraph import Paragraph
 
 MAX_CHARS = 499
 MAX_BYTES = 499
+MAX_REQUESTS_PER_SECOND = 4.0  # Stay safely under the 5 req/s server limit
+MIN_REQUEST_INTERVAL = 1.0 / MAX_REQUESTS_PER_SECOND
+MAX_RETRIES = 5
+RETRY_BASE_DELAY = 2.0
+MAX_RETRY_DELAY = 32.0
 SOURCE_DOCX = Path("Project.pdf1.docx")
 OUTPUT_DOCX = Path("translated.docx")
 DEFAULT_ENV_PATH = Path(__file__).resolve().parent / ".env"
@@ -19,6 +27,77 @@ _CLAUSE_BREAK = re.compile(r'([,;:\u2014]+["”’\')\]]*)\s+')
 
 class TranslatorProtocol(Protocol):
     def translate(self, text: str) -> str: ...
+
+
+class RateLimitedTranslator:
+    """Wraps a translator with request pacing, 429/transient retries, and chunk caching."""
+
+    def __init__(
+        self,
+        translator: TranslatorProtocol,
+        min_interval: float = MIN_REQUEST_INTERVAL,
+        max_retries: int = MAX_RETRIES,
+        retry_base_delay: float = RETRY_BASE_DELAY,
+        max_retry_delay: float = MAX_RETRY_DELAY,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if min_interval < 0:
+            raise ValueError("min_interval must be non-negative")
+        if max_retries < 0:
+            raise ValueError("max_retries must be non-negative")
+        if retry_base_delay < 0 or max_retry_delay < 0:
+            raise ValueError("retry delays must be non-negative")
+
+        self.translator = translator
+        self.min_interval = min_interval
+        self.max_retries = max_retries
+        self.retry_base_delay = retry_base_delay
+        self.max_retry_delay = max_retry_delay
+        self._sleep = sleep_fn
+        self._monotonic = monotonic_fn
+        self._last_request_at: Optional[float] = None
+        self._cache: dict[str, str] = {}
+
+    def _wait_for_slot(self) -> None:
+        if self.min_interval <= 0 or self._last_request_at is None:
+            return
+        elapsed = self._monotonic() - self._last_request_at
+        remaining = self.min_interval - elapsed
+        if remaining > 0:
+            self._sleep(remaining)
+
+    def translate(self, text: str) -> str:
+        if text in self._cache:
+            return self._cache[text]
+
+        for attempt in range(self.max_retries + 1):
+            self._wait_for_slot()
+            try:
+                result = self.translator.translate(text)
+            except (TooManyRequests, RequestError, requests.exceptions.RequestException):
+                self._last_request_at = self._monotonic()
+                if attempt >= self.max_retries:
+                    raise
+                delay = min(
+                    self.retry_base_delay * (2**attempt),
+                    self.max_retry_delay,
+                )
+                self._sleep(delay)
+            else:
+                self._last_request_at = self._monotonic()
+                if (
+                    isinstance(result, str)
+                    and result.strip()
+                    and not result.startswith("MYMEMORY WARNING:")
+                ):
+                    self._cache[text] = result
+                return result
+
+        raise RuntimeError("Exceeded retry loop unexpectedly")
+
+    def translate_batch(self, batch: list[str]) -> list[str]:
+        return [self.translate(item) for item in batch]
 
 
 def _fits_limit(text: str, max_chars: int, max_bytes: int) -> bool:
@@ -153,8 +232,19 @@ def translate_document(
     translator: TranslatorProtocol,
     max_chars: int = MAX_CHARS,
     max_bytes: int = MAX_BYTES,
+    min_interval: float = MIN_REQUEST_INTERVAL,
+    max_retries: int = MAX_RETRIES,
 ) -> int:
     """Translate all non-empty body and table paragraphs in a .docx file."""
+    active_translator: TranslatorProtocol = (
+        translator
+        if isinstance(translator, RateLimitedTranslator)
+        else RateLimitedTranslator(
+            translator,
+            min_interval=min_interval,
+            max_retries=max_retries,
+        )
+    )
     doc = Document(str(input_path))
     translated_count = 0
 
@@ -165,7 +255,7 @@ def translate_document(
                 translated_count += 1
                 print(f"Paragraph {translated_count} : {para.text}")
                 translated = translate_text(
-                    translator,
+                    active_translator,
                     para.text,
                     max_chars=max_chars,
                     max_bytes=max_bytes,
@@ -228,7 +318,8 @@ def get_mymemory_email(env_path: Union[str, Path] = DEFAULT_ENV_PATH) -> Union[s
 
 def main() -> None:
     email = get_mymemory_email()
-    translator = MyMemoryTranslator(source="en-US", target="sw-KE", email=email)
+    base_translator = MyMemoryTranslator(source="en-US", target="sw-KE", email=email)
+    translator = RateLimitedTranslator(base_translator)
     translate_document(SOURCE_DOCX, OUTPUT_DOCX, translator)
     print("Document saved successfully")
 
