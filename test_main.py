@@ -531,6 +531,20 @@ class SafeMyMemoryAndProviderTests(unittest.TestCase):
         self.assertEqual(primary_calls, ["one", "two"])
         self.assertEqual(fallback_calls, ["two", "three"])
 
+    def test_fallback_errors_do_not_chain_quota_exceeded(self) -> None:
+        class QuotaPrimary:
+            def translate(self, text: str) -> str:
+                raise QuotaExceededError("Quota exhausted")
+
+        class FailingFallback:
+            def translate(self, text: str) -> str:
+                raise ConnectionError("RemoteDisconnected")
+
+        tr = FallbackTranslator(QuotaPrimary(), FailingFallback)
+        with self.assertRaises(ConnectionError) as ctx:
+            tr.translate("hello")
+        self.assertIsNone(ctx.exception.__context__)
+
 
 if __name__ == "__main__":
     unittest.main()

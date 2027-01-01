@@ -286,14 +286,13 @@ class FallbackTranslator:
         self._fallback: Optional[TranslatorProtocol] = None
 
     def translate(self, text: str) -> str:
-        if self._fallback is not None:
-            return self._fallback.translate(text)
-        try:
-            return self.primary.translate(text)
-        except QuotaExceededError:
-            print("MyMemory quota exceeded; switching to GoogleTranslator fallback.")
-            self._fallback = self._fallback_factory()
-            return self._fallback.translate(text)
+        if self._fallback is None:
+            try:
+                return self.primary.translate(text)
+            except QuotaExceededError:
+                print("MyMemory quota exceeded; switching to GoogleTranslator fallback.")
+                self._fallback = self._fallback_factory()
+        return self._fallback.translate(text)
 
 
 def _fits_limit(text: str, max_chars: int, max_bytes: int) -> bool:
