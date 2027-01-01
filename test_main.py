@@ -16,6 +16,7 @@ from main import (
     MAX_BYTES,
     MAX_CHARS,
     MIN_REQUEST_INTERVAL,
+    FallbackTranslator,
     QuotaExceededError,
     RateLimitedTranslator,
     RateLimitError,
@@ -496,10 +497,39 @@ class SafeMyMemoryAndProviderTests(unittest.TestCase):
                 self.assertIsInstance(tr.translator, GoogleTranslator)
                 self.assertEqual((max_c, max_b), (GOOGLE_MAX_CHARS, GOOGLE_MAX_BYTES))
 
+            env_file.write_text("\ufeffTRANSLATOR_PROVIDER=auto\n", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True):
+                tr, max_c, max_b = build_translator_from_env(env_file, cache_file)
+                self.assertIsInstance(tr, FallbackTranslator)
+                self.assertEqual((max_c, max_b), (MAX_CHARS, MAX_BYTES))
+
             env_file.write_text("TRANSLATOR_PROVIDER=unknown\n", encoding="utf-8")
             with patch.dict(os.environ, {}, clear=True):
                 with self.assertRaises(ValueError):
                     build_translator_from_env(env_file, cache_file)
+
+    def test_fallback_translator_switches_permanently_on_quota_exceeded(self) -> None:
+        primary_calls: list[str] = []
+        fallback_calls: list[str] = []
+
+        class Primary:
+            def translate(self, text: str) -> str:
+                primary_calls.append(text)
+                if text == "two":
+                    raise QuotaExceededError("Quota exhausted")
+                return f"mm:{text}"
+
+        class Fallback:
+            def translate(self, text: str) -> str:
+                fallback_calls.append(text)
+                return f"gg:{text}"
+
+        tr = FallbackTranslator(Primary(), Fallback)
+        self.assertEqual(tr.translate("one"), "mm:one")
+        self.assertEqual(tr.translate("two"), "gg:two")
+        self.assertEqual(tr.translate("three"), "gg:three")
+        self.assertEqual(primary_calls, ["one", "two"])
+        self.assertEqual(fallback_calls, ["two", "three"])
 
 
 if __name__ == "__main__":

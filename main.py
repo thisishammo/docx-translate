@@ -14,8 +14,8 @@ from docx.text.paragraph import Paragraph
 
 MAX_CHARS = 499
 MAX_BYTES = 499
-GOOGLE_MAX_CHARS = 4999
-GOOGLE_MAX_BYTES = 20000
+GOOGLE_MAX_CHARS = 1800
+GOOGLE_MAX_BYTES = 10000
 MIN_REQUEST_INTERVAL = 1.0  # Gentle pacing (<= 1 req/sec) to avoid 429 bursts
 MAX_ADAPTIVE_INTERVAL = 5.0
 MAX_RETRIES = 5
@@ -273,6 +273,29 @@ class RateLimitedTranslator:
         return [self.translate(item) for item in batch]
 
 
+class FallbackTranslator:
+    """Uses primary translator and switches permanently to fallback on QuotaExceededError."""
+
+    def __init__(
+        self,
+        primary: TranslatorProtocol,
+        fallback_factory: Callable[[], TranslatorProtocol],
+    ) -> None:
+        self.primary = primary
+        self._fallback_factory = fallback_factory
+        self._fallback: Optional[TranslatorProtocol] = None
+
+    def translate(self, text: str) -> str:
+        if self._fallback is not None:
+            return self._fallback.translate(text)
+        try:
+            return self.primary.translate(text)
+        except QuotaExceededError:
+            print("MyMemory quota exceeded; switching to GoogleTranslator fallback.")
+            self._fallback = self._fallback_factory()
+            return self._fallback.translate(text)
+
+
 def _fits_limit(text: str, max_chars: int, max_bytes: int) -> bool:
     return len(text) <= max_chars and len(text.encode("utf-8")) <= max_bytes
 
@@ -413,7 +436,7 @@ def translate_document(
     """Translate all non-empty body and table paragraphs in a .docx file."""
     active_translator: TranslatorProtocol = (
         translator
-        if isinstance(translator, RateLimitedTranslator)
+        if isinstance(translator, (RateLimitedTranslator, FallbackTranslator))
         else RateLimitedTranslator(
             translator,
             min_interval=min_interval,
@@ -466,7 +489,7 @@ def load_dotenv(env_path: Union[str, Path] = DEFAULT_ENV_PATH) -> dict[str, str]
         return {}
 
     loaded: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
@@ -494,7 +517,7 @@ def get_mymemory_email(env_path: Union[str, Path] = DEFAULT_ENV_PATH) -> Optiona
 def build_translator_from_env(
     env_path: Union[str, Path] = DEFAULT_ENV_PATH,
     cache_path: Optional[Union[str, Path]] = DEFAULT_CACHE_PATH,
-) -> tuple[RateLimitedTranslator, int, int]:
+) -> tuple[TranslatorProtocol, int, int]:
     """Build the configured translator and its chunk limits from .env / environment."""
     load_dotenv(env_path)
     provider = os.getenv("TRANSLATOR_PROVIDER", "mymemory").strip().lower() or "mymemory"
@@ -526,8 +549,28 @@ def build_translator_from_env(
             GOOGLE_MAX_CHARS,
             GOOGLE_MAX_BYTES,
         )
+    if provider == "auto":
+        email = get_mymemory_email(env_path)
+        primary = RateLimitedTranslator(
+            SafeMyMemoryTranslator(source="en-US", target="sw-KE", email=email),
+            cache_path=cache_path,
+            cache_namespace="en-US->sw-KE",
+        )
+        return (
+            FallbackTranslator(
+                primary,
+                lambda: RateLimitedTranslator(
+                    GoogleTranslator(source="en", target="sw"),
+                    min_interval=0.5,
+                    cache_path=cache_path,
+                    cache_namespace="en->sw",
+                ),
+            ),
+            MAX_CHARS,
+            MAX_BYTES,
+        )
     raise ValueError(
-        f"Unsupported TRANSLATOR_PROVIDER: {provider!r}. Expected 'mymemory' or 'google'."
+        f"Unsupported TRANSLATOR_PROVIDER: {provider!r}. Expected 'mymemory', 'google', or 'auto'."
     )
 
 
