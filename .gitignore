@@ -13,6 +13,7 @@ ENV/
 .env
 .env.*
 !.env.example
+.translation_cache.json
 
 # Testing, coverage & linters
 .pytest_cache/

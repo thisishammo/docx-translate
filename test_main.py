@@ -2,18 +2,25 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from deep_translator import GoogleTranslator
 from deep_translator.exceptions import NotValidLength, RequestError, TooManyRequests
 from deep_translator.validate import is_input_valid
 from docx import Document
 from docx.shared import Pt
 
 from main import (
+    GOOGLE_MAX_BYTES,
+    GOOGLE_MAX_CHARS,
     MAX_BYTES,
     MAX_CHARS,
     MIN_REQUEST_INTERVAL,
+    QuotaExceededError,
     RateLimitedTranslator,
+    RateLimitError,
+    SafeMyMemoryTranslator,
+    build_translator_from_env,
     get_mymemory_email,
     load_dotenv,
     set_paragraph_text,
@@ -359,6 +366,140 @@ class RateLimitedTranslatorTests(unittest.TestCase):
         self.assertEqual(wrapped.translate("warn"), "MYMEMORY WARNING: QUOTA")
         self.assertEqual(wrapped.translate("warn"), "MYMEMORY WARNING: QUOTA")
         self.assertEqual(calls, 3)
+
+    def test_adaptive_slowdown_and_retry_after_header(self) -> None:
+        clock = FakeClock()
+        attempts = 0
+
+        class RetryAfterTranslator:
+            def translate(self, text: str) -> str:
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise RateLimitError("slow down", retry_after=7.0)
+                return f"ok:{text}"
+
+        wrapped = RateLimitedTranslator(
+            RetryAfterTranslator(),
+            min_interval=0.5,
+            max_interval=4.0,
+            max_retries=2,
+            retry_base_delay=2.0,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+        )
+        self.assertEqual(wrapped.translate("first"), "ok:first")
+        self.assertEqual(wrapped.translate("second"), "ok:second")
+        self.assertEqual(wrapped.min_interval, 1.0)
+        self.assertEqual(clock.sleeps, [7.0, 1.0])
+
+    def test_does_not_retry_quota_exceeded_and_persists_disk_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_file = Path(tmpdir) / ".translation_cache.json"
+            clock = FakeClock()
+            calls: list[str] = []
+
+            class QuotaFailOnSecondTranslator:
+                def translate(self, text: str) -> str:
+                    calls.append(text)
+                    if text == "second":
+                        raise QuotaExceededError("Daily quota reached")
+                    return f"sw:{text}"
+
+            first_run = RateLimitedTranslator(
+                QuotaFailOnSecondTranslator(),
+                min_interval=0.0,
+                max_retries=3,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+                cache_path=cache_file,
+                cache_namespace="en-US->sw-KE",
+            )
+            self.assertEqual(first_run.translate("first"), "sw:first")
+            with self.assertRaises(QuotaExceededError):
+                first_run.translate("second")
+            self.assertEqual(calls, ["first", "second"])
+            self.assertEqual(clock.sleeps, [])
+
+            # Second run reloads "first" from disk without hitting the translator.
+            second_calls: list[str] = []
+
+            class RecoveryTranslator:
+                def translate(self, text: str) -> str:
+                    second_calls.append(text)
+                    return f"sw:{text}"
+
+            second_run = RateLimitedTranslator(
+                RecoveryTranslator(),
+                min_interval=0.0,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+                cache_path=cache_file,
+                cache_namespace="en-US->sw-KE",
+            )
+            self.assertEqual(second_run.translate("first"), "sw:first")
+            self.assertEqual(second_run.translate("second"), "sw:second")
+            self.assertEqual(second_calls, ["second"])
+
+
+class SafeMyMemoryAndProviderTests(unittest.TestCase):
+    def _mock_response(self, status_code: int, json_body: dict, headers: dict | None = None) -> Mock:
+        resp = Mock()
+        resp.status_code = status_code
+        resp.headers = headers or {}
+        resp.json.return_value = json_body
+        resp.text = str(json_body)
+        return resp
+
+    def test_429_quota_vs_rate_limit_classification(self) -> None:
+        session = Mock()
+        translator = SafeMyMemoryTranslator(source="en-US", target="sw-KE", session=session)
+
+        session.get.return_value = self._mock_response(
+            429,
+            {"responseData": {"translatedText": "MYMEMORY WARNING: YOU USED ALL AVAILABLE FREE TRANSLATIONS FOR TODAY"}},
+        )
+        with self.assertRaises(QuotaExceededError):
+            translator.translate("hello")
+
+        session.get.return_value = self._mock_response(
+            429,
+            {"responseDetails": "Too many requests"},
+            headers={"Retry-After": "12"},
+        )
+        with self.assertRaises(RateLimitError) as ctx:
+            translator.translate("hello")
+        self.assertEqual(ctx.exception.retry_after, 12.0)
+
+        session.get.return_value = self._mock_response(
+            200,
+            {"responseStatus": 429, "responseData": {"translatedText": "MYMEMORY WARNING: QUOTA"}},
+        )
+        with self.assertRaises(QuotaExceededError):
+            translator.translate("hello")
+
+    def test_build_translator_from_env_providers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_file = Path(tmpdir) / ".env"
+            cache_file = Path(tmpdir) / "cache.json"
+
+            env_file.write_text("MYMEMORY_EMAIL=user@example.com\n", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True):
+                tr, max_c, max_b = build_translator_from_env(env_file, cache_file)
+                self.assertIsInstance(tr.translator, SafeMyMemoryTranslator)
+                self.assertEqual(tr.translator.email, "user@example.com")
+                self.assertEqual((max_c, max_b), (MAX_CHARS, MAX_BYTES))
+
+            env_file.write_text("TRANSLATOR_PROVIDER=google\n", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True):
+                tr, max_c, max_b = build_translator_from_env(env_file, cache_file)
+                self.assertIsInstance(tr.translator, GoogleTranslator)
+                self.assertEqual((max_c, max_b), (GOOGLE_MAX_CHARS, GOOGLE_MAX_BYTES))
+
+            env_file.write_text("TRANSLATOR_PROVIDER=unknown\n", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(ValueError):
+                    build_translator_from_env(env_file, cache_file)
 
 
 if __name__ == "__main__":

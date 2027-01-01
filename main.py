@@ -1,25 +1,30 @@
+import json
 import os
 import re
 import time
 from pathlib import Path
-from typing import Callable, Optional, Protocol, Union
+from typing import Callable, List, Optional, Protocol, Union
 
 import requests
-from deep_translator import MyMemoryTranslator
-from deep_translator.exceptions import RequestError, TooManyRequests
+from deep_translator import GoogleTranslator, MyMemoryTranslator
+from deep_translator.exceptions import RequestError, TooManyRequests, TranslationNotFound
+from deep_translator.validate import is_empty, is_input_valid, request_failed
 from docx import Document
 from docx.text.paragraph import Paragraph
 
 MAX_CHARS = 499
 MAX_BYTES = 499
-MAX_REQUESTS_PER_SECOND = 4.0  # Stay safely under the 5 req/s server limit
-MIN_REQUEST_INTERVAL = 1.0 / MAX_REQUESTS_PER_SECOND
+GOOGLE_MAX_CHARS = 4999
+GOOGLE_MAX_BYTES = 20000
+MIN_REQUEST_INTERVAL = 1.0  # Gentle pacing (<= 1 req/sec) to avoid 429 bursts
+MAX_ADAPTIVE_INTERVAL = 5.0
 MAX_RETRIES = 5
 RETRY_BASE_DELAY = 2.0
-MAX_RETRY_DELAY = 32.0
+MAX_RETRY_DELAY = 60.0
 SOURCE_DOCX = Path("Project.pdf1.docx")
 OUTPUT_DOCX = Path("translated.docx")
 DEFAULT_ENV_PATH = Path(__file__).resolve().parent / ".env"
+DEFAULT_CACHE_PATH = Path(__file__).resolve().parent / ".translation_cache.json"
 
 _SENTENCE_BREAK = re.compile(r'([.!?…]+["”’\')\]]*)\s+')
 _CLAUSE_BREAK = re.compile(r'([,;:\u2014]+["”’\')\]]*)\s+')
@@ -29,21 +34,152 @@ class TranslatorProtocol(Protocol):
     def translate(self, text: str) -> str: ...
 
 
+class RateLimitError(TooManyRequests):
+    """HTTP 429 rate-limit error carrying an optional Retry-After delay."""
+
+    def __init__(self, message: Optional[str] = None, retry_after: Optional[float] = None) -> None:
+        super().__init__(message) if message else super().__init__()
+        self.retry_after = retry_after
+
+
+class QuotaExceededError(RuntimeError):
+    """Non-retryable error raised when the translation provider's daily quota is exhausted."""
+
+
+def _parse_retry_after(header_value: Optional[str]) -> Optional[float]:
+    if not header_value:
+        return None
+    try:
+        seconds = float(header_value.strip())
+    except ValueError:
+        return None
+    return seconds if seconds > 0 else None
+
+
+def _extract_mymemory_429_detail(response: requests.Response) -> str:
+    try:
+        payload = response.json()
+    except ValueError:
+        return response.text.strip()
+    if isinstance(payload, dict):
+        translated = (payload.get("responseData") or {}).get("translatedText")
+        details = payload.get("responseDetails")
+        return str(translated or details or response.text).strip()
+    return response.text.strip()
+
+
+def _is_mymemory_quota_message(text: str) -> bool:
+    upper = text.upper()
+    return (
+        "MYMEMORY WARNING:" in upper
+        or "USED ALL AVAILABLE FREE TRANSLATIONS" in upper
+    )
+
+
+class SafeMyMemoryTranslator(MyMemoryTranslator):
+    """MyMemoryTranslator subclass that inspects 429 responses and reuses an HTTP session."""
+
+    def __init__(
+        self,
+        source: str = "auto",
+        target: str = "en",
+        proxies: Optional[dict] = None,
+        session: Optional[requests.Session] = None,
+        timeout: float = 30.0,
+        **kwargs,
+    ) -> None:
+        super().__init__(source=source, target=target, proxies=proxies, **kwargs)
+        self._session = session or requests.Session()
+        self._timeout = timeout
+
+    def translate(
+        self, text: str, return_all: bool = False, **kwargs
+    ) -> Union[str, List[str]]:
+        if not is_input_valid(text, max_chars=500):
+            raise TranslationNotFound(text)
+
+        text = text.strip()
+        if self._same_source_target() or is_empty(text):
+            return text
+
+        params = dict(self._url_params)
+        params["langpair"] = f"{self._source}|{self._target}"
+        if self.payload_key:
+            params[self.payload_key] = text
+        if self.email:
+            params["de"] = self.email
+
+        response = self._session.get(
+            self._base_url,
+            params=params,
+            proxies=self.proxies,
+            timeout=self._timeout,
+        )
+        try:
+            if response.status_code == 429:
+                detail = _extract_mymemory_429_detail(response)
+                if _is_mymemory_quota_message(detail):
+                    raise QuotaExceededError(
+                        f"{detail} Set TRANSLATOR_PROVIDER=google in .env or wait for quota reset."
+                    )
+                retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+                raise RateLimitError(
+                    f"MyMemory rate limit (HTTP 429): {detail or 'Too many requests'}",
+                    retry_after=retry_after,
+                )
+
+            if request_failed(status_code=response.status_code):
+                raise RequestError()
+
+            data = response.json()
+        finally:
+            response.close()
+
+        if not data:
+            raise TranslationNotFound(text)
+
+        response_data = data.get("responseData") or {}
+        translation = response_data.get("translatedText")
+        all_matches = data.get("matches", [])
+
+        if data.get("responseStatus") == 429 or (
+            isinstance(translation, str) and _is_mymemory_quota_message(translation)
+        ):
+            detail = str(translation or data.get("responseDetails") or "Quota exceeded").strip()
+            raise QuotaExceededError(
+                f"{detail} Set TRANSLATOR_PROVIDER=google in .env or wait for quota reset."
+            )
+
+        if translation:
+            if not return_all:
+                return translation
+            return [translation] + list(all_matches)
+
+        matches = (match["translation"] for match in all_matches if match.get("translation"))
+        next_match = next(matches, None)
+        if not next_match:
+            raise TranslationNotFound(text)
+        return next_match if not return_all else list(all_matches)
+
+
 class RateLimitedTranslator:
-    """Wraps a translator with request pacing, 429/transient retries, and chunk caching."""
+    """Wraps a translator with adaptive request pacing, 429 retries, and optional disk cache."""
 
     def __init__(
         self,
         translator: TranslatorProtocol,
         min_interval: float = MIN_REQUEST_INTERVAL,
+        max_interval: float = MAX_ADAPTIVE_INTERVAL,
         max_retries: int = MAX_RETRIES,
         retry_base_delay: float = RETRY_BASE_DELAY,
         max_retry_delay: float = MAX_RETRY_DELAY,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
+        cache_path: Optional[Union[str, Path]] = None,
+        cache_namespace: str = "",
     ) -> None:
-        if min_interval < 0:
-            raise ValueError("min_interval must be non-negative")
+        if min_interval < 0 or max_interval < 0:
+            raise ValueError("min_interval and max_interval must be non-negative")
         if max_retries < 0:
             raise ValueError("max_retries must be non-negative")
         if retry_base_delay < 0 or max_retry_delay < 0:
@@ -51,13 +187,41 @@ class RateLimitedTranslator:
 
         self.translator = translator
         self.min_interval = min_interval
+        self.max_interval = max(max_interval, min_interval)
         self.max_retries = max_retries
         self.retry_base_delay = retry_base_delay
         self.max_retry_delay = max_retry_delay
         self._sleep = sleep_fn
         self._monotonic = monotonic_fn
         self._last_request_at: Optional[float] = None
-        self._cache: dict[str, str] = {}
+        self._cache_path = Path(cache_path) if cache_path else None
+        self._cache_namespace = cache_namespace
+        self._cache: dict[str, str] = self._load_cache()
+
+    def _cache_key(self, text: str) -> str:
+        return f"{self._cache_namespace}:{text}" if self._cache_namespace else text
+
+    def _load_cache(self) -> dict[str, str]:
+        if not self._cache_path or not self._cache_path.is_file():
+            return {}
+        try:
+            raw = json.loads(self._cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        return {str(k): str(v) for k, v in raw.items() if isinstance(v, str)}
+
+    def _save_cache(self) -> None:
+        if not self._cache_path:
+            return
+        self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._cache_path.with_name(f"{self._cache_path.name}.tmp")
+        tmp_path.write_text(
+            json.dumps(self._cache, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, self._cache_path)
 
     def _wait_for_slot(self) -> None:
         if self.min_interval <= 0 or self._last_request_at is None:
@@ -68,30 +232,39 @@ class RateLimitedTranslator:
             self._sleep(remaining)
 
     def translate(self, text: str) -> str:
-        if text in self._cache:
-            return self._cache[text]
+        key = self._cache_key(text)
+        if key in self._cache:
+            return self._cache[key]
 
         for attempt in range(self.max_retries + 1):
             self._wait_for_slot()
             try:
                 result = self.translator.translate(text)
-            except (TooManyRequests, RequestError, requests.exceptions.RequestException):
+            except (TooManyRequests, RequestError, requests.exceptions.RequestException) as exc:
                 self._last_request_at = self._monotonic()
                 if attempt >= self.max_retries:
                     raise
-                delay = min(
+                if self.min_interval > 0:
+                    self.min_interval = min(
+                        max(self.min_interval * 2, 1.0),
+                        self.max_interval,
+                    )
+                backoff = min(
                     self.retry_base_delay * (2**attempt),
                     self.max_retry_delay,
                 )
+                retry_after = getattr(exc, "retry_after", None)
+                delay = max(backoff, retry_after or 0.0)
                 self._sleep(delay)
             else:
                 self._last_request_at = self._monotonic()
                 if (
                     isinstance(result, str)
                     and result.strip()
-                    and not result.startswith("MYMEMORY WARNING:")
+                    and not _is_mymemory_quota_message(result)
                 ):
-                    self._cache[text] = result
+                    self._cache[key] = result
+                    self._save_cache()
                 return result
 
         raise RuntimeError("Exceeded retry loop unexpectedly")
@@ -208,8 +381,10 @@ def translate_text(
             raise RuntimeError(
                 f"Empty or invalid translation returned for chunk: {chunk!r}"
             )
-        if translated.startswith("MYMEMORY WARNING:"):
-            raise RuntimeError(translated)
+        if _is_mymemory_quota_message(translated):
+            raise QuotaExceededError(
+                f"{translated.strip()} Set TRANSLATOR_PROVIDER=google in .env or wait for quota reset."
+            )
         translated_chunks.append(translated.strip())
     return " ".join(translated_chunks)
 
@@ -309,18 +484,62 @@ def load_dotenv(env_path: Union[str, Path] = DEFAULT_ENV_PATH) -> dict[str, str]
     return loaded
 
 
-def get_mymemory_email(env_path: Union[str, Path] = DEFAULT_ENV_PATH) -> Union[str, None]:
+def get_mymemory_email(env_path: Union[str, Path] = DEFAULT_ENV_PATH) -> Optional[str]:
     """Load .env if present and return MYMEMORY_EMAIL, or None if unset/blank."""
     load_dotenv(env_path)
     email = os.getenv("MYMEMORY_EMAIL", "").strip()
     return email or None
 
 
+def build_translator_from_env(
+    env_path: Union[str, Path] = DEFAULT_ENV_PATH,
+    cache_path: Optional[Union[str, Path]] = DEFAULT_CACHE_PATH,
+) -> tuple[RateLimitedTranslator, int, int]:
+    """Build the configured translator and its chunk limits from .env / environment."""
+    load_dotenv(env_path)
+    provider = os.getenv("TRANSLATOR_PROVIDER", "mymemory").strip().lower() or "mymemory"
+    if provider == "mymemory":
+        email = get_mymemory_email(env_path)
+        base_translator: TranslatorProtocol = SafeMyMemoryTranslator(
+            source="en-US",
+            target="sw-KE",
+            email=email,
+        )
+        return (
+            RateLimitedTranslator(
+                base_translator,
+                cache_path=cache_path,
+                cache_namespace="en-US->sw-KE",
+            ),
+            MAX_CHARS,
+            MAX_BYTES,
+        )
+    if provider == "google":
+        base_translator = GoogleTranslator(source="en", target="sw")
+        return (
+            RateLimitedTranslator(
+                base_translator,
+                min_interval=0.5,
+                cache_path=cache_path,
+                cache_namespace="en->sw",
+            ),
+            GOOGLE_MAX_CHARS,
+            GOOGLE_MAX_BYTES,
+        )
+    raise ValueError(
+        f"Unsupported TRANSLATOR_PROVIDER: {provider!r}. Expected 'mymemory' or 'google'."
+    )
+
+
 def main() -> None:
-    email = get_mymemory_email()
-    base_translator = MyMemoryTranslator(source="en-US", target="sw-KE", email=email)
-    translator = RateLimitedTranslator(base_translator)
-    translate_document(SOURCE_DOCX, OUTPUT_DOCX, translator)
+    translator, max_chars, max_bytes = build_translator_from_env()
+    translate_document(
+        SOURCE_DOCX,
+        OUTPUT_DOCX,
+        translator,
+        max_chars=max_chars,
+        max_bytes=max_bytes,
+    )
     print("Document saved successfully")
 
 
